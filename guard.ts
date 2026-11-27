@@ -49,10 +49,12 @@ export interface RemindVerdict {
 }
 
 /**
- * Full settle-time decision (pure): abort short-circuits, a stop request
+ * Full settle-time decision (pure): an all-completed list is natural
+ * completion (resets the baseline) and is checked FIRST — finishing the list
+ * beats any abort/stop signal. Then abort short-circuits, a stop request
  * (user interjection OR the model's own stop marker) silences this settle
- * while aligning the baseline (chain reset), empty list resets, unchanged
- * signature silences, everything else reminds.
+ * while aligning the baseline (chain reset), unchanged signature silences,
+ * everything else reminds.
  */
 export function shouldRemind(
 	tasks: readonly Task[],
@@ -60,10 +62,10 @@ export function shouldRemind(
 	aborted: boolean,
 	stopRequested = false,
 ): RemindVerdict {
+	if (incompleteTasks(tasks).length === 0) return { remind: false, nextSignature: undefined, reason: "all_done" };
 	if (aborted) return { remind: false, nextSignature: undefined, reason: "aborted" };
 	const sig = signatureOf(tasks);
 	if (stopRequested) return { remind: false, nextSignature: sig, reason: "stopped" };
-	if (incompleteTasks(tasks).length === 0) return { remind: false, nextSignature: undefined, reason: "all_done" };
 	if (sig === lastSignature) return { remind: false, nextSignature: sig, reason: "no_progress" };
 	return { remind: true, nextSignature: sig, reason: undefined };
 }

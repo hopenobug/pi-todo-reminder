@@ -86,6 +86,23 @@ describe("shouldRemind", () => {
 		expect(shouldRemind(progressed, after.nextSignature, false).remind).toBe(true);
 	});
 
+	it("all_done takes precedence over a stop request (natural completion needs no closure note)", () => {
+		expect(shouldRemind([t(1, "completed")], sig, false, true)).toEqual({ remind: false, nextSignature: undefined, reason: "all_done" });
+	});
+
+	it("all_done takes precedence over the no_progress check", () => {
+		// Empty incomplete set means signatureOf([]) === "" — never let that
+		// look like "no progress" when the last signature was also empty.
+		expect(shouldRemind([], undefined, false)).toEqual({ remind: false, nextSignature: undefined, reason: "all_done" });
+	});
+
+	it("all_done takes precedence over abort and a stop request", () => {
+		const done: Task[] = [t(1, "completed"), t(2, "deleted")];
+		expect(shouldRemind(done, sig, true, false)).toEqual({ remind: false, nextSignature: undefined, reason: "all_done" });
+		expect(shouldRemind(done, sig, false, true)).toEqual({ remind: false, nextSignature: undefined, reason: "all_done" });
+		expect(shouldRemind([], undefined, true, true)).toEqual({ remind: false, nextSignature: undefined, reason: "all_done" });
+	});
+
 	it("abort takes precedence over a stop request and resets the signature", () => {
 		expect(shouldRemind(tasks, sig, true, true)).toEqual({ remind: false, nextSignature: undefined, reason: "aborted" });
 	});
