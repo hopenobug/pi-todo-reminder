@@ -237,9 +237,16 @@ export default function (pi: ExtensionAPI) {
 
 	// Request-time periodic reminder: appended only to this LLM request, never
 	// persisted and never triggers a turn. Works even without a todo snapshot.
-	// Skipped when the model cannot call `todo` at all, so sessions without the
-	// tool get no noise; on failure fails open (remind, main-session default).
-	pi.on("context", (event, ctx) => {
+	// Registered on `context_with_system` (which runs after every `context`
+	// handler) so context-rebuilding extensions such as
+	// billion-context-pi-lean — whose `context` handler rebuilds messages from
+	// persisted session entries and drops transient custom messages — cannot
+	// strip the reminder before it reaches the provider. The full transcript
+	// (leading system message included) is returned unchanged apart from the
+	// appended reminder. Skipped when the model cannot call `todo` at all, so
+	// sessions without the tool get no noise; on failure fails open (remind,
+	// main-session default).
+	pi.on("context_with_system", (event, ctx) => {
 		try {
 			const key = sessionKey(ctx);
 			const state = periodicStates.get(key);
