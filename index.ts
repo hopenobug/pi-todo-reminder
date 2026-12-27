@@ -98,11 +98,10 @@ interface SessionSlot {
 	userInterrupted: boolean;
 }
 
-/** Human-readable reason for a suppressed reminder (shown in the passive note). */
-const SUPPRESS_REASON_TEXT: Record<SuppressReason, string> = {
+/** Human-readable reason for a suppressed reminder (shown in the passive note; no_progress stays silent). */
+const SUPPRESS_REASON_TEXT: Partial<Record<SuppressReason, string>> = {
 	aborted: "检测到手动中止，本次不自动续跑。",
 	stopped: "检测到停止请求（用户插话或模型判定不应继续），已停止自动续跑。",
-	no_progress: "todo 列表自上次提醒后无变化（任务无进展），本次不重复提醒。",
 	all_done: "所有任务已完成，自动续跑结束。",
 };
 
@@ -344,14 +343,15 @@ export default function (pi: ExtensionAPI) {
 			slot.reminded = false;
 			// Passive reason note (display-only, never triggers a turn) — only
 			// when a chain was actually active. Never on abort (manual stop must
-			// stay fully silent) nor on all_done (natural completion needs no
-			// closure note).
+			// stay fully silent), all_done (natural completion needs no closure
+			// note), or no_progress (the infinite-loop guard must stay silent).
 			const reason = verdict.reason;
-			if (wasReminded && reason && reason !== "aborted" && reason !== "all_done") {
+			const reasonText = SUPPRESS_REASON_TEXT[reason];
+			if (wasReminded && reasonText) {
 				try {
 					pi.sendMessage({
 						customType: REMINDER_CUSTOM_TYPE,
-						content: `[自动提醒] ${SUPPRESS_REASON_TEXT[reason]}`,
+						content: `[自动提醒] ${reasonText}`,
 						display: true,
 						details: { sessionKey: key, reason, signature: verdict.nextSignature, tasks: slot.tasks },
 					});

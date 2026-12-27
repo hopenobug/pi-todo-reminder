@@ -304,6 +304,23 @@ describe("periodic reminder extension wiring", () => {
 		expect(pi.sendMessage.mock.calls[0][1]).toEqual({ triggerTurn: true });
 	});
 
+	it("stays fully silent on a no_progress settle after a reminder (no passive note)", () => {
+		const { emit, pi } = setup();
+		emit("tool_execution_end", {
+			toolName: "todo",
+			isError: false,
+			result: { details: { tasks: [{ id: 1, subject: "待办", status: "pending" }] } },
+		});
+		emit("agent_settled", { aborted: false });
+		expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+		expect(pi.sendMessage.mock.calls[0][1]).toEqual({ triggerTurn: true });
+
+		// Same signature after the follow-up run: the infinite-loop guard
+		// must not display a suppression note either.
+		emit("agent_settled", { aborted: false });
+		expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+	});
+
 	it("pauses settle reminders while plan mode is active and resumes on exit with pre-plan progress", () => {
 		const contractEntry = (mode: "plan" | "normal") => ({
 			type: "custom_message",
