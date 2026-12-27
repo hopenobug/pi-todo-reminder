@@ -40,6 +40,60 @@ export const REMINDER_STOP_MARKER = "todo-reminder:stop";
 /** Why a settle chose not to remind (set when remind=false). */
 export type SuppressReason = "aborted" | "stopped" | "no_progress" | "all_done";
 
+/** Periodic in-run reminder thresholds: consecutive turns without todo / since last periodic reminder. */
+export const PERIODIC_TODO_TURNS = 10;
+export const PERIODIC_REMINDER_TURNS = 10;
+/** Backoff ceiling for the gap between periodic reminders (10 → 15 → 20 → 25 …). */
+export const PERIODIC_REMINDER_MAX_TURNS = 25;
+/** Extra turns added to the reminder gap after each injection (capped at PERIODIC_REMINDER_MAX_TURNS). */
+const PERIODIC_REMINDER_STEP_TURNS = 5;
+
+/** Per-session periodic reminder clock. All values are turn counts (0 = before any turn in this run). */
+export interface PeriodicState {
+	currentTurn: number;
+	/** Turn of the last `todo` tool call (any result) — the honest count for the message. */
+	lastTodoTurn: number;
+	/** Turn of the last streaming user interjection (steer/followUp) — grants a grace window without falsifying the todo count. */
+	lastUserTurn: number;
+	lastReminderTurn: number;
+	/**
+	 * Required gap since `lastReminderTurn` before the next periodic reminder.
+	 * Starts at PERIODIC_REMINDER_TURNS, grows by 5 after each injection up to
+	 * PERIODIC_REMINDER_MAX_TURNS, and is reset by todo usage, streaming
+	 * interjection and each new run.
+	 */
+	reminderInterval: number;
+}
+
+/** Next reminder gap after an injection: 10 → 15 → 20 → 25 → 25 … (capped). */
+export function nextReminderInterval(current: number): number {
+	return Math.min(
+		Math.max(current, PERIODIC_REMINDER_TURNS) + PERIODIC_REMINDER_STEP_TURNS,
+		PERIODIC_REMINDER_MAX_TURNS,
+	);
+}
+
+/**
+ * Periodic in-run reminder decision (pure): inject only when the model has
+ * gone the threshold number of turns without a `todo` call OR a streaming
+ * user interjection (whichever is more recent), AND the current reminder
+ * gap (at least minTurnsSinceReminder, widened by the state's backoff
+ * interval) has elapsed since the last periodic reminder. Both conditions
+ * are independent, so resetting either clock delays the next reminder.
+ */
+export function shouldInjectPeriodicReminder(
+	state: PeriodicState,
+	minTurnsSinceTodo = PERIODIC_TODO_TURNS,
+	minTurnsSinceReminder = PERIODIC_REMINDER_TURNS,
+): boolean {
+	const idleSince = Math.max(state.lastTodoTurn, state.lastUserTurn);
+	const reminderGap = Math.max(minTurnsSinceReminder, state.reminderInterval);
+	return (
+		state.currentTurn - idleSince >= minTurnsSinceTodo &&
+		state.currentTurn - state.lastReminderTurn >= reminderGap
+	);
+}
+
 export interface RemindVerdict {
 	remind: boolean;
 	/** Signature to store as "last reminded". `undefined` resets the guard. */
@@ -75,18 +129,10 @@ function formatTaskLine(t: Task): string {
 	return `- #${t.id} ${t.subject}`;
 }
 
-/**
- * Reminder message body. in_progress first (the agent should finish what it
- * started), then pending, each group by id. `renderReminderContent` is only
- * called when `shouldRemind` returned remind=true, i.e. the list is non-empty.
- */
-export function renderReminderContent(tasks: readonly Task[], includeCodemodeHint = false): string {
-	const inProgress = incompleteTasks(tasks)
-		.filter((t) => t.status === "in_progress")
-		.sort((a, b) => a.id - b.id);
-	const pending = incompleteTasks(tasks)
-		.filter((t) => t.status === "pending")
-		.sort((a, b) => a.id - b.id);
+/** Render already-filtered unfinished tasks grouped in_progress first, then pending, each sorted by id. */
+function renderIncompleteTaskSection(incomplete: readonly Task[]): string[] {
+	const inProgress = incomplete.filter((t) => t.status === "in_progress").sort((a, b) => a.id - b.id);
+	const pending = incomplete.filter((t) => t.status === "pending").sort((a, b) => a.id - b.id);
 	const taskSection: string[] = [];
 	if (inProgress.length > 0) {
 		taskSection.push("进行中：", ...inProgress.map(formatTaskLine));
@@ -94,14 +140,54 @@ export function renderReminderContent(tasks: readonly Task[], includeCodemodeHin
 	if (pending.length > 0) {
 		taskSection.push("待办：", ...pending.map(formatTaskLine));
 	}
+	return taskSection;
+}
+
+/**
+ * Softening appended to periodic reminders when unfinished tasks exist: makes
+ * ignoring the reminder acceptable for a long-running task and suggests
+ * splitting coarse tasks instead of making no-op todo calls.
+ */
+const PERIODIC_LONG_TASK_HINT =
+	"若你正在持续处理同一任务且计划未变，可忽略本提醒，无需为此调用 todo；若该任务还需很多轮，可将其拆成更小的 todo 项。";
+
+/**
+ * Periodic in-run reminder body. With unfinished tasks it lists them
+ * (in_progress first, then pending); without any unfinished task (no list,
+ * empty list, or all done) it falls back to a generic prompt to create/maintain
+ * a task list. Completed/deleted tasks are never listed. Both variants say
+ * the reminder can be ignored when it does not apply.
+ */
+export function renderPeriodicReminderContent(tasks: readonly Task[] | undefined, turnsSinceTodo: number): string {
+	const all = tasks ?? [];
+	const incomplete = incompleteTasks(all);
+	if (incomplete.length > 0) {
+		return [
+			`[自动提醒] 你已经连续 ${turnsSinceTodo} 轮没有使用 todo 工具更新任务列表了。如果任务有进展或计划有变化，请用 todo 工具更新任务状态。`,
+			PERIODIC_LONG_TASK_HINT,
+			"当前未完成任务：",
+			...renderIncompleteTaskSection(incomplete),
+		].join("\n");
+	}
+	return `[自动提醒] 你已经连续 ${turnsSinceTodo} 轮没有使用 todo 工具了。如果当前任务包含多个步骤，请用 todo 工具创建任务列表跟踪进度。若当前无需跟踪多步骤进度，可忽略本提醒。`;
+}
+
+/**
+ * Reminder message body. in_progress first (the agent should finish what it
+ * started), then pending, each group by id. `renderReminderContent` is only
+ * called when `shouldRemind` returned remind=true, i.e. the list is non-empty.
+ */
+export function renderReminderContent(tasks: readonly Task[], includeCodemodeHint = false): string {
+	const taskSection = renderIncompleteTaskSection(incompleteTasks(tasks));
 	const requirements: string[] = [];
 	if (includeCodemodeHint) {
 		requirements.push("能用 codemode 批量完成的步骤，优先用 codemode 一次完成，而不是逐个调用工具。");
 	}
-	requirements.push("如果某个任务被阻塞或无法继续，说明原因并用 todo 工具记录（如 blockedBy 或 metadata）。");
+	requirements.push("如果某个任务被外部阻塞，用 todo 工具更新它的状态并简述原因，然后继续处理其它任务。");
 	const numbered = requirements.map((r, i) => `${i + 1}. ${r}`);
 	numbered.push(
-		`${numbered.length + 1}. 如果判断不应再自动续跑（如用户已接管或要求停止、任务受阻），请在回复最后一行输出 \`<!-- ${REMINDER_STOP_MARKER} -->\`，系统将停止提醒；否则不要输出。`,
+		`${numbered.length + 1}. 只有当整个任务列表无法再推进（所有任务都被外部阻塞）、或你判断用户已接管或要求停止时，才在回复最后一行输出 ` +
+			`\`<!-- ${REMINDER_STOP_MARKER} -->\`，系统将停止提醒；除该机制外，不要在任何地方提及或复述该标记。`,
 	);
 	return [
 		"[自动提醒] 本次运行已结束，但 todo 列表仍有未完成任务，请继续执行：",

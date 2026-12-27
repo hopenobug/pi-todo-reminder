@@ -25,6 +25,23 @@
  * invalidates ctx proxies during session replacement) resolves to "" — the
  * shared fallback slot, the same safe default rpiv-todo uses.
  *
+ * Periodic in-run reminder: whenever a session has gone 10 turns without a
+ * todo tool call or a streaming user interjection (whichever is more recent)
+ * AND the reminder gap has elapsed since the last periodic reminder, a
+ * temporary custom message is appended to the next LLM request (context
+ * event) — even when no todo snapshot exists yet. The reminder gap starts at
+ * 10 turns and backs off (adds 5 after each injection, capped at 25) so a
+ * long-running coarse task is not reminded every 10 turns; todo usage,
+ * streaming user interjections and a new run reset the gap to 10. Clocks
+ * reset per run (agent_start); streaming user
+ * interjections (input with steer/followUp) grant a grace window via
+ * lastUserTurn WITHOUT falsifying the honest "turns since last todo call"
+ * count (lastTodoTurn); nested todo calls through codemode also surface as
+ * tool_execution_end events. Injection is skipped when the model's active
+ * tool set lacks `todo` (best effort — getActiveTools reflects the session
+ * the runtime is bound to; failures fail open so the main session keeps
+ * getting reminders).
+ *
  * Stop-judgment: the reminder itself instructs the model to emit the stop
  * marker (REMINDER_STOP_MARKER) when it judges auto-continuation should end
  * (user took over / asked to stop / task externally blocked). The model sees
@@ -35,9 +52,15 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+	PERIODIC_REMINDER_TURNS,
+	PERIODIC_TODO_TURNS,
 	REMINDER_STOP_MARKER,
+	nextReminderInterval,
+	renderPeriodicReminderContent,
 	renderReminderContent,
+	shouldInjectPeriodicReminder,
 	shouldRemind,
+	type PeriodicState,
 	type SuppressReason,
 	type Task,
 } from "./guard.ts";
@@ -45,6 +68,7 @@ import {
 const TODO_TOOL_NAME = "todo";
 const CODEMODE_TOOL_NAME = "codemode";
 const REMINDER_CUSTOM_TYPE = "pi-todo-reminder";
+const PERIODIC_REMINDER_CUSTOM_TYPE = "pi-todo-reminder-periodic";
 
 /** rpiv-todo's TaskDetails.tasks, read from the ToolResultMessage envelope. */
 type TodoToolResult = { details?: { tasks?: Task[] } };
@@ -77,15 +101,105 @@ function sessionKey(ctx: ExtensionContext): string {
 
 export default function (pi: ExtensionAPI) {
 	const slots = new Map<string, SessionSlot>();
+	/** Periodic in-run reminder clocks, independent of whether any todo snapshot exists. */
+	const periodicStates = new Map<string, PeriodicState>();
 
+	const todoToolAvailable = (): boolean => {
+		try {
+			return pi.getActiveTools().includes(TODO_TOOL_NAME);
+		} catch {
+			return true; // fail open: keep reminding the foreground main session
+		}
+	};
+
+	const createPeriodicState = (): PeriodicState => ({
+		currentTurn: 0,
+		lastTodoTurn: 0,
+		lastUserTurn: 0,
+		lastReminderTurn: 0,
+		reminderInterval: PERIODIC_REMINDER_TURNS,
+	});
+
+	const getPeriodicState = (key: string): PeriodicState => {
+		let state = periodicStates.get(key);
+		if (!state) {
+			state = createPeriodicState();
+			periodicStates.set(key, state);
+		}
+		return state;
+	};
+
+	pi.on("agent_start", (_event, ctx) => {
+		periodicStates.set(sessionKey(ctx), createPeriodicState());
+	});
+
+	// Pi's turnIndex is 0-based; keep currentTurn 1-based so the reset value 0
+	// means "before any turn" and the 10th turn satisfies the 10-turn threshold.
+	pi.on("turn_start", (event, ctx) => {
+		const state = getPeriodicState(sessionKey(ctx));
+		state.currentTurn = event.turnIndex + 1;
+	});
+
+	// User interjection during a streaming run (steer / followUp) grants a fresh
+	// 10-turn grace period from the current turn and resets the reminder
+	// backoff. Only lastUserTurn (the grace baseline) and the reminder clocks
+	// are reset — lastTodoTurn keeps the honest "turns since last todo call"
+	// count for the reminder text. Idle prompts have no streamingBehavior and
+	// are covered by the agent_start reset instead.
+	pi.on("input", (event, ctx) => {
+		if (event.streamingBehavior !== "steer" && event.streamingBehavior !== "followUp") return;
+		const state = getPeriodicState(sessionKey(ctx));
+		state.lastUserTurn = state.currentTurn;
+		state.lastReminderTurn = state.currentTurn;
+		state.reminderInterval = PERIODIC_REMINDER_TURNS;
+	});
+
+	// Pi emits tool_execution_end for nested calls made through ctx.executeTool()
+	// (e.g. codemode) with the same toolName/result shape, so both direct and
+	// nested todo calls are covered without filtering on parentToolCallId.
+	// Any todo call (even a failed one) counts as todo usage for the idle clock
+	// and resets the reminder backoff to its base interval.
 	pi.on("tool_execution_end", (event, ctx) => {
-		if (event.toolName !== TODO_TOOL_NAME || event.isError) return;
+		if (event.toolName !== TODO_TOOL_NAME) return;
+		const key = sessionKey(ctx);
+		const periodic = getPeriodicState(key);
+		periodic.lastTodoTurn = periodic.currentTurn;
+		periodic.reminderInterval = PERIODIC_REMINDER_TURNS;
+		if (event.isError) return;
 		const tasks = (event.result as TodoToolResult | undefined)?.details?.tasks;
 		if (!Array.isArray(tasks)) return;
-		const key = sessionKey(ctx);
 		const slot: SessionSlot = slots.get(key) ?? { tasks, lastSignature: undefined, reminded: false, userInterrupted: false };
 		slot.tasks = tasks;
 		slots.set(key, slot);
+	});
+
+	// Request-time periodic reminder: appended only to this LLM request, never
+	// persisted and never triggers a turn. Works even without a todo snapshot.
+	// Skipped when the model cannot call `todo` at all, so sessions without the
+	// tool get no noise; on failure fails open (remind, main-session default).
+	pi.on("context", (event, ctx) => {
+		try {
+			const key = sessionKey(ctx);
+			const state = periodicStates.get(key);
+			if (!state || !shouldInjectPeriodicReminder(state, PERIODIC_TODO_TURNS, PERIODIC_REMINDER_TURNS)) return;
+			if (!todoToolAvailable()) return;
+			const content = renderPeriodicReminderContent(slots.get(key)?.tasks, state.currentTurn - state.lastTodoTurn);
+			const reminderMessage = {
+				role: "custom" as const,
+				customType: PERIODIC_REMINDER_CUSTOM_TYPE,
+				content,
+				display: false,
+				timestamp: Date.now(),
+			};
+			state.lastReminderTurn = state.currentTurn;
+			state.reminderInterval = nextReminderInterval(state.reminderInterval);
+			return { messages: [...event.messages, reminderMessage] };
+		} catch (error) {
+			console.warn(
+				`[pi-todo-reminder] failed to inject periodic reminder: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return { messages: event.messages };
+		}
 	});
 
 	// User manually starts a run while our reminder chain is active → that
@@ -93,7 +207,8 @@ export default function (pi: ExtensionAPI) {
 	// user's initial task prompt never counts as an interruption.
 	pi.on("before_agent_start", (event, ctx) => {
 		if (event.messageType !== "user") return;
-		const slot = slots.get(sessionKey(ctx));
+		const key = sessionKey(ctx);
+		const slot = slots.get(key);
 		if (slot?.reminded) slot.userInterrupted = true;
 	});
 
@@ -103,7 +218,8 @@ export default function (pi: ExtensionAPI) {
 	// stop marker in that run's assistant replies means it judged the chain
 	// should end — same settle semantics, consumed together.
 	pi.on("agent_end", (event, ctx) => {
-		const slot = slots.get(sessionKey(ctx));
+		const key = sessionKey(ctx);
+		const slot = slots.get(key);
 		if (!slot?.reminded) return;
 		const modelSaidStop = event.messages.some(
 			(m) =>
@@ -175,6 +291,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
-		slots.delete(sessionKey(ctx));
+		const key = sessionKey(ctx);
+		slots.delete(key);
+		periodicStates.delete(key);
 	});
 }

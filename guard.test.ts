@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { incompleteTasks, REMINDER_STOP_MARKER, renderReminderContent, shouldRemind, signatureOf, type Task } from "./guard.ts";
+import {
+	incompleteTasks,
+	nextReminderInterval,
+	PERIODIC_REMINDER_MAX_TURNS,
+	PERIODIC_REMINDER_TURNS,
+	PERIODIC_TODO_TURNS,
+	REMINDER_STOP_MARKER,
+	renderPeriodicReminderContent,
+	renderReminderContent,
+	shouldInjectPeriodicReminder,
+	shouldRemind,
+	signatureOf,
+	type PeriodicState,
+	type Task,
+} from "./guard.ts";
 
 const t = (id: number, status: Task["status"], subject = `task ${id}`): Task => ({ id, subject, status });
 
@@ -141,6 +155,138 @@ describe("renderReminderContent", () => {
 	it("includes the stop-marker instruction for the model to judge continuation", () => {
 		const content = renderReminderContent([t(1, "pending")]);
 		expect(content).toContain(REMINDER_STOP_MARKER);
-		expect(content).toContain("不应再自动续跑");
+		expect(content).toContain("无法再推进");
+		expect(content).toContain("不要在任何地方提及或复述该标记");
+	});
+});
+
+describe("shouldInjectPeriodicReminder", () => {
+	const state = (overrides: Partial<PeriodicState> = {}): PeriodicState => ({
+		currentTurn: 0,
+		lastTodoTurn: 0,
+		lastUserTurn: 0,
+		lastReminderTurn: 0,
+		reminderInterval: PERIODIC_REMINDER_TURNS,
+		...overrides,
+	});
+
+	it("defaults to 10/10 thresholds", () => {
+		expect(PERIODIC_TODO_TURNS).toBe(10);
+		expect(PERIODIC_REMINDER_TURNS).toBe(10);
+		expect(PERIODIC_REMINDER_MAX_TURNS).toBe(25);
+	});
+
+	it("survives 9 idle turns and fires on turn 10 with no todo snapshot", () => {
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 9 }))).toBe(false);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 10 }))).toBe(true);
+	});
+
+	it("requires the reminder clock to have elapsed too", () => {
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 10, lastReminderTurn: 1 }))).toBe(false);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 11, lastReminderTurn: 1 }))).toBe(true);
+	});
+
+	it("requires the todo clock to have elapsed independently", () => {
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 10, lastTodoTurn: 1 }))).toBe(false);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 11, lastTodoTurn: 1 }))).toBe(true);
+	});
+
+	it("recomputes the next trigger after either clock advances", () => {
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 10, lastTodoTurn: 10, lastReminderTurn: 0 }))).toBe(false);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 20, lastTodoTurn: 10, lastReminderTurn: 0 }))).toBe(true);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 20, lastTodoTurn: 10, lastReminderTurn: 10 }))).toBe(true);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 20, lastTodoTurn: 11, lastReminderTurn: 10 }))).toBe(false);
+	});
+
+	it("grants a grace window from a streaming user interjection via lastUserTurn", () => {
+		// Interjection at turn 5 with no todo usage: no reminder until turn 15.
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 14, lastUserTurn: 5 }))).toBe(false);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 15, lastUserTurn: 5 }))).toBe(true);
+	});
+
+	it("uses the more recent of lastTodoTurn and lastUserTurn as the idle baseline", () => {
+		// Todo used at 8, user interjected at 5: baseline is the todo call at 8.
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 15, lastTodoTurn: 8, lastUserTurn: 5 }))).toBe(false);
+		// Todo used at 3, user interjected at 5: baseline is the interjection at 5.
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 14, lastTodoTurn: 3, lastUserTurn: 5 }))).toBe(false);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 15, lastTodoTurn: 3, lastUserTurn: 5 }))).toBe(true);
+	});
+
+	it("grows the reminder gap by 5 after each injection, capped at 25", () => {
+		expect(nextReminderInterval(10)).toBe(15);
+		expect(nextReminderInterval(15)).toBe(20);
+		expect(nextReminderInterval(20)).toBe(25);
+		expect(nextReminderInterval(25)).toBe(25);
+	});
+
+	it("waits out the backoff interval since the last reminder", () => {
+		// First reminder at turn 10 → gap 15: turn 24 is still backed off, turn 25 fires.
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 24, lastReminderTurn: 10, reminderInterval: 15 }))).toBe(false);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 25, lastReminderTurn: 10, reminderInterval: 15 }))).toBe(true);
+		// Second reminder at turn 25 → gap 20: turn 44 is still backed off, turn 45 fires.
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 44, lastReminderTurn: 25, reminderInterval: 20 }))).toBe(false);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 45, lastReminderTurn: 25, reminderInterval: 20 }))).toBe(true);
+		// Capped at 25: turn 69 is still backed off after an injection at turn 45, turn 70 fires.
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 69, lastReminderTurn: 45, reminderInterval: 25 }))).toBe(false);
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 70, lastReminderTurn: 45, reminderInterval: 25 }))).toBe(true);
+		// The todo clock still applies independently while backed off.
+		expect(shouldInjectPeriodicReminder(state({ currentTurn: 25, lastTodoTurn: 20, lastReminderTurn: 10, reminderInterval: 15 }))).toBe(false);
+	});
+});
+
+describe("renderPeriodicReminderContent", () => {
+	it("uses the generic prompt when there is no todo snapshot or the list is empty", () => {
+		for (const tasks of [undefined, [] as Task[]]) {
+			const content = renderPeriodicReminderContent(tasks, 10);
+			expect(content).toBe(
+				"[自动提醒] 你已经连续 10 轮没有使用 todo 工具了。如果当前任务包含多个步骤，请用 todo 工具创建任务列表跟踪进度。若当前无需跟踪多步骤进度，可忽略本提醒。",
+			);
+			expect(content).not.toContain("当前未完成任务：");
+		}
+	});
+
+	it("uses the generic prompt when all tasks are completed/deleted", () => {
+		const content = renderPeriodicReminderContent([t(1, "completed"), t(2, "deleted")], 12);
+		expect(content).toContain("你已经连续 12 轮没有使用 todo 工具了");
+		expect(content).toContain("请用 todo 工具创建任务列表跟踪进度");
+		expect(content).toContain("可忽略本提醒");
+		expect(content).not.toContain("当前未完成任务：");
+		expect(content).not.toContain("#1");
+	});
+
+	it("says a long-running task reminder may be ignored and coarse tasks split when a task list exists", () => {
+		const content = renderPeriodicReminderContent([t(1, "pending", "大重构")], 30);
+		expect(content).toContain("若你正在持续处理同一任务且计划未变，可忽略本提醒，无需为此调用 todo");
+		expect(content).toContain("若该任务还需很多轮，可将其拆成更小的 todo 项");
+	});
+
+	it("lists only unfinished tasks grouped in_progress then pending, sorted by id", () => {
+		const content = renderPeriodicReminderContent(
+			[t(9, "pending", "发布"), t(2, "in_progress", "写测试"), t(3, "completed", "完成"), t(5, "pending", "写文档"), t(4, "deleted", "删除")],
+			10,
+		);
+		expect(content).toContain("你已经连续 10 轮没有使用 todo 工具更新任务列表了");
+		expect(content).toContain("当前未完成任务：");
+		expect(content).toContain("进行中：");
+		expect(content).toContain("待办：");
+		expect(content).toContain("- #2 写测试");
+		expect(content).toContain("- #5 写文档");
+		expect(content).toContain("- #9 发布");
+		expect(content).not.toContain("#3");
+		expect(content).not.toContain("#4");
+		expect(content.indexOf("进行中：")).toBeLessThan(content.indexOf("#2"));
+		expect(content.indexOf("#2")).toBeLessThan(content.indexOf("待办："));
+		expect(content.indexOf("待办：")).toBeLessThan(content.indexOf("#5"));
+		expect(content.indexOf("#5")).toBeLessThan(content.indexOf("#9"));
+	});
+
+	it("never includes the stop marker or codemode hint", () => {
+		for (const content of [
+			renderPeriodicReminderContent(undefined, 10),
+			renderPeriodicReminderContent([t(1, "pending")], 10),
+		]) {
+			expect(content).not.toContain(REMINDER_STOP_MARKER);
+			expect(content).not.toContain("codemode");
+		}
 	});
 });

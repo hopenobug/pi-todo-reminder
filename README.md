@@ -28,6 +28,21 @@ Pi 扩展：当一次 agent 运行**真正结束**、而 todo 列表里还有未
 
 两次 settle 之间签名不变 ⇒ agent 没碰 todo ⇒ 不再提醒。只要完成一个任务或新增一个任务，签名就变，提醒自然重新武装。
 
+## 周期 todo 使用提醒（运行中）
+
+除了运行结束后的续跑提醒，扩展还在一次运行内部做周期提醒：
+
+- 连续 10 轮没有使用 `todo` 工具且无运行中插话（空闲基线取 `max(lastTodoTurn, lastUserTurn)`，即两者中更近者，`currentTurn - 基线 >= 10`），且与上次周期提醒的间隔已满（首次 10 轮，之后每次注入增加 5 轮：15 → 20 → 25，上限 25 轮，`currentTurn - lastReminderTurn >= max(10, reminderInterval)`）时，在下一次发给模型的请求里临时追加一条提醒（`customType: pi-todo-reminder-periodic`，`display: false`）。提醒文案中的「连续 N 轮」始终是距上次 `todo` 调用的真实轮数（`currentTurn - lastTodoTurn`），不会因插话重置而失真。
+- 退避（10 → 15 → 20 → 25 封顶）用于避免粗粒度长任务被反复唠叨；`todo` 调用（仍算使用）、运行中插话与新 run 都会把间隔重置回 10。
+- 文案软化：有未完成任务时末尾提示「若你正在持续处理同一任务且计划未变，可忽略本提醒，无需为此调用 todo；若该任务还需很多轮，可将其拆成更小的 todo 项。」；通用文案末尾提示「若当前无需跟踪多步骤进度，可忽略本提醒。」，避免为消除提醒而做无意义的 todo 调用。
+- 当前没有 todo 快照（从未创建）、任务为空或全部完成时，使用通用文案提醒模型按需创建任务列表；有未完成任务时附上未完成任务列表（进行中优先，其次待办，按 id 排序，绝不列 completed/deleted）。
+- 周期提醒只影响本次 LLM 请求，不写入会话记录、不在 UI 显示、不触发新 turn；注入失败时只输出警告，返回原消息列表。
+- 节流时钟按 sessionKey 维护，每次 `agent_start`（新 run）都重置为 0，不跨 run 累计。`turn_start` 推进当前轮次（0-based `turnIndex` 转为从 1 开始计数，使未用 todo 时第 10 轮触发）。
+- 运行中用户插话（`input` 事件的 `streamingBehavior` 为 `steer` 或 `followUp`）会把插话轮记入 `lastUserTurn` 并重置提醒时钟与退避间隔，给予 10 轮宽限，但不覆盖 `lastTodoTurn`；空闲提交的 prompt 由 `agent_start` 重置。
+- 仅当模型当前可调用 `todo` 工具（活跃工具集包含 `todo`）时才注入，避免给没有该工具的会话制造噪音；无法判断工具集（如会话替换期间 `getActiveTools` 抛错）时按可注入处理（fail open）。
+- 任何 `todo` 工具调用（无论成功失败）都会重置空闲时钟；成功的调用同时更新任务快照。Pi 对 `codemode` 等通过 `ctx.executeTool()` 发起的嵌套调用同样发出 `tool_execution_end`（`toolName: "todo"`，带 `details.tasks`，可选 `parentToolCallId`），因此直接调用与嵌套调用由同一处理器统一覆盖。
+- 周期提醒状态与 `agent_settled` 续跑提醒的 `reminded` / `userInterrupted` / `lastSignature` 完全解耦。
+
 ## 停止机制
 
 两个来源，语义相同，在下一次 settle 统一消费：
@@ -65,9 +80,10 @@ npm test        # vitest run
 
 ## 文件结构
 
-- `index.ts` — Pi 生命周期挂载：`tool_execution_end` 收集 todo 快照，`before_agent_start` / `agent_end` 捕获停止信号，`agent_settled` 决策并注入消息。
-- `guard.ts` — 纯决策与渲染逻辑，不 import Pi，因此无限循环防护可以脱离 Pi 运行时单测。
-- `guard.test.ts` — 覆盖签名、抑制分支、停止语义与提醒正文。
+- `index.ts` — Pi 生命周期挂载：`tool_execution_end` 收集 todo 快照并重置周期时钟，`agent_start` / `turn_start` / `input` 维护运行中周期时钟，`context` 在请求时临时注入周期提醒，`before_agent_start` / `agent_end` 捕获停止信号，`agent_settled` 决策并注入续跑提醒。
+- `guard.ts` — 纯决策与渲染逻辑（含 `shouldInjectPeriodicReminder` 与 `renderPeriodicReminderContent`），不 import Pi，因此无限循环防护与周期判定可以脱离 Pi 运行时单测。
+- `guard.test.ts` — 覆盖签名、抑制分支、停止语义、提醒正文与周期提醒判定/文案。
+- `index.test.ts` — 使用最小假 Pi 捕获扩展事件处理器，覆盖周期提醒注入、节流重置、steer/followUp 重置、嵌套 todo 及状态隔离。
 
 ## License
 
