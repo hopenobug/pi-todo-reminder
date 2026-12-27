@@ -42,6 +42,18 @@
  * the runtime is bound to; failures fail open so the main session keeps
  * getting reminders).
  *
+ * Plan mode interop (@narumitw/pi-plan-mode): plan mode keeps `todo` active
+ * but rejects calls by policy, so reminders are suppressed while a session is
+ * plan-active. Primary signal: the plugin's persisted "plan-mode-transition"
+ * contract (details.mode) — read from the session branch so it is visible
+ * outside an LLM request, and from request messages as a request-time view;
+ * fallback: todo calls rejected with "Plan mode blocks tool" arm per-session
+ * suppression (cleared by a "normal" contract or a successful todo call).
+ * Rejected calls do not count as todo usage. Suppression PAUSES the settle
+ * reminder chain (signature baseline, armed flag and interjection flag are
+ * preserved) instead of ending it, so the first settle after plan mode ends
+ * can still remind about the real progress made before it.
+ *
  * Stop-judgment: the reminder itself instructs the model to emit the stop
  * marker (REMINDER_STOP_MARKER) when it judges auto-continuation should end
  * (user took over / asked to stop / task externally blocked). The model sees
@@ -55,12 +67,16 @@ import {
 	PERIODIC_REMINDER_TURNS,
 	PERIODIC_TODO_TURNS,
 	REMINDER_STOP_MARKER,
+	isPlanModeRejection,
 	nextReminderInterval,
+	planContractMode,
+	planContractModeFromEntries,
 	renderPeriodicReminderContent,
 	renderReminderContent,
 	shouldInjectPeriodicReminder,
 	shouldRemind,
 	type PeriodicState,
+	type PlanContractMode,
 	type SuppressReason,
 	type Task,
 } from "./guard.ts";
@@ -103,6 +119,45 @@ export default function (pi: ExtensionAPI) {
 	const slots = new Map<string, SessionSlot>();
 	/** Periodic in-run reminder clocks, independent of whether any todo snapshot exists. */
 	const periodicStates = new Map<string, PeriodicState>();
+
+	/**
+	 * In-memory plan-mode suppression fallback, used when no persisted
+	 * contract is observable (sessions predating the contract, or a ctx that
+	 * cannot read the branch): armed by blocked-call feedback or a "plan"
+	 * contract in a request; disarmed by a "normal" contract or a successful
+	 * todo call.
+	 */
+	const planModeSessions = new Set<string>();
+
+	/**
+	 * Plan mode state read from the persisted contract in the session branch.
+	 * The plugin publishes a contract on every transition (as a
+	 * custom_message entry), so the newest contract on the branch is the
+	 * current mode. Unlike the request messages this is readable outside an
+	 * LLM request — needed by `before_agent_start` / `agent_end` /
+	 * `agent_settled`, which carry no message list.
+	 */
+	const planModeFromSession = (ctx: ExtensionContext): PlanContractMode | undefined => {
+		try {
+			const entries = ctx.sessionManager.getBranch();
+			return planContractModeFromEntries(entries);
+		} catch {
+			return undefined; // stale ctx during session replacement
+		}
+	};
+
+	/**
+	 * Whether plan mode is active for this session. The persisted contract is
+	 * authoritative (it survives compaction and mode switches that happen
+	 * without a request in between); the in-memory set is the fallback for
+	 * sessions where no contract is observable. The `context` handler instead
+	 * prefers the request's own contract when present — see there.
+	 */
+	const planModeActive = (key: string, ctx: ExtensionContext): boolean => {
+		const fromSession = planModeFromSession(ctx);
+		if (fromSession) return fromSession === "plan";
+		return planModeSessions.has(key);
+	};
 
 	const todoToolAvailable = (): boolean => {
 		try {
@@ -157,12 +212,19 @@ export default function (pi: ExtensionAPI) {
 	// Pi emits tool_execution_end for nested calls made through ctx.executeTool()
 	// (e.g. codemode) with the same toolName/result shape, so both direct and
 	// nested todo calls are covered without filtering on parentToolCallId.
-	// Any todo call (even a failed one) counts as todo usage for the idle clock
-	// and resets the reminder backoff to its base interval.
+	// A plan-mode policy rejection is feedback that todo is unusable, not
+	// usage: it arms suppression and does not touch the clocks or snapshot.
 	pi.on("tool_execution_end", (event, ctx) => {
 		if (event.toolName !== TODO_TOOL_NAME) return;
 		const key = sessionKey(ctx);
 		const periodic = getPeriodicState(key);
+		if (event.isError && isPlanModeRejection(event.result)) {
+			planModeSessions.add(key);
+			return;
+		}
+		planModeSessions.delete(key);
+		// Any other todo call (even a failed one) counts as todo usage for the idle clock
+		// and resets the reminder backoff to its base interval.
 		periodic.lastTodoTurn = periodic.currentTurn;
 		periodic.reminderInterval = PERIODIC_REMINDER_TURNS;
 		if (event.isError) return;
@@ -181,8 +243,19 @@ export default function (pi: ExtensionAPI) {
 		try {
 			const key = sessionKey(ctx);
 			const state = periodicStates.get(key);
+			// Track plan mode transitions on every request, even when no injection
+			// is due, so suppression is current when a reminder finally fires.
+			const contractMode = planContractMode(event.messages);
+			if (contractMode === "plan") planModeSessions.add(key);
+			else if (contractMode === "normal") planModeSessions.delete(key);
 			if (!state || !shouldInjectPeriodicReminder(state, PERIODIC_TODO_TURNS, PERIODIC_REMINDER_TURNS)) return;
-			if (!todoToolAvailable()) return;
+			// When the request itself carries a contract, it is the freshest view for
+			// THIS request: on older Pi runtimes (<0.87) the plan-mode plugin shares
+			// the `context` phase and restores its in-memory mode into the request
+			// messages, which can be newer than the persisted branch. The branch
+			// stays authoritative for events without a message list.
+			const planActive = contractMode !== undefined ? contractMode === "plan" : planModeActive(key, ctx);
+			if (!todoToolAvailable() || planActive) return;
 			const content = renderPeriodicReminderContent(slots.get(key)?.tasks, state.currentTurn - state.lastTodoTurn);
 			const reminderMessage = {
 				role: "custom" as const,
@@ -208,6 +281,9 @@ export default function (pi: ExtensionAPI) {
 	pi.on("before_agent_start", (event, ctx) => {
 		if (event.messageType !== "user") return;
 		const key = sessionKey(ctx);
+		// Plan mode pauses the reminder chain: the mode entry itself is sent as
+		// a user message and must not consume the interjection flag.
+		if (planModeActive(key, ctx)) return;
 		const slot = slots.get(key);
 		if (slot?.reminded) slot.userInterrupted = true;
 	});
@@ -221,6 +297,11 @@ export default function (pi: ExtensionAPI) {
 		const key = sessionKey(ctx);
 		const slot = slots.get(key);
 		if (!slot?.reminded) return;
+		// While plan mode is active the reminder chain is paused, not ended:
+		// the interjection flag must survive, so the reminder can resume once
+		// plan mode ends. (Plan mode entries carry a user message, which would
+		// otherwise consume the flag and silence the resumed reminder.)
+		if (planModeActive(key, ctx)) return;
 		const modelSaidStop = event.messages.some(
 			(m) =>
 				m.role === "assistant" &&
@@ -239,6 +320,12 @@ export default function (pi: ExtensionAPI) {
 		const slot = slots.get(key);
 		// No todo activity in this session — nothing to remind about.
 		if (!slot) return;
+		// Plan mode rejects todo calls by policy, so a settle reminder would
+		// only provoke a blocked call. Pause the chain instead of ending it:
+		// the signature baseline, the armed flag and the interjection flag are
+		// all left untouched, so the first settle after plan mode ends can
+		// still remind about the real progress made before it.
+		if (planModeActive(key, ctx)) return;
 		const wasReminded = slot.reminded;
 		const interrupted = slot.userInterrupted;
 		slot.userInterrupted = false;
@@ -294,5 +381,6 @@ export default function (pi: ExtensionAPI) {
 		const key = sessionKey(ctx);
 		slots.delete(key);
 		periodicStates.delete(key);
+		planModeSessions.delete(key);
 	});
 }

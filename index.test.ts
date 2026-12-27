@@ -212,6 +212,59 @@ describe("periodic reminder extension wiring", () => {
 		expect(failing.emit("context", { messages: [] })).toBeDefined();
 	});
 
+	it("suppresses periodic reminders while plan mode is active and resumes after it ends", () => {
+		const planContract = { role: "custom" as const, customType: "plan-mode-transition", content: "[PI PLAN MODE CONTRACT v1: PLAN]", display: false, details: { version: 1, mode: "plan" }, timestamp: 0 };
+		const normalContract = { role: "custom" as const, customType: "plan-mode-transition", content: "[PI PLAN MODE CONTRACT v1: NORMAL]", display: false, details: { version: 1, mode: "normal" }, timestamp: 0 };
+		const { emit, turns } = setup();
+		emit("agent_start");
+		turns(0, 10);
+		// Plan mode active: never inject, even past the threshold.
+		expect(emit("context", { messages: [planContract] })).toBeUndefined();
+		turns(10, 5);
+		expect(emit("context", { messages: [planContract] })).toBeUndefined();
+		// Plan mode exits: the "normal" contract re-arms injection immediately
+		// (the turn clocks kept running, so the reminder is already due).
+		const result = emit("context", { messages: [normalContract] });
+		expect(result.messages).toHaveLength(2);
+		expect(result.messages[1].content).toContain("todo 工具");
+	});
+
+	it("arms suppression from a plan-mode-rejected todo call without counting it as usage", () => {
+		// No contract message visible (e.g. compacted away before restore): the
+		// rejected call is the only signal.
+		const planRejection = {
+			toolName: "todo",
+			isError: true,
+			result: { content: [{ type: "text", text: "Plan mode blocks tool 'todo' because it is not selected by the Plan policy." }] },
+		};
+		const normalContract = { role: "custom" as const, customType: "plan-mode-transition", content: "[PI PLAN MODE CONTRACT v1: NORMAL]", display: false, details: { version: 1, mode: "normal" }, timestamp: 0 };
+		const { emit, turns } = setup();
+		emit("agent_start");
+		turns(0, 10);
+		emit("tool_execution_end", planRejection);
+		// Suppressed even past the threshold.
+		expect(emit("context", { messages: [] })).toBeUndefined();
+		// A "normal" contract disarms suppression. Because the rejected call did
+		// NOT reset the idle clock, the reminder is immediately due — this also
+		// proves the rejection was not counted as todo usage.
+		const result = emit("context", { messages: [normalContract] });
+		expect(result.messages[1].content).toContain("你已经连续 10 轮没有使用 todo 工具了");
+
+		// A successful todo call also disarms suppression and resets the idle clock.
+		emit("tool_execution_end", planRejection);
+		expect(emit("context", { messages: [] })).toBeUndefined();
+		emit("tool_execution_end", {
+			toolName: "todo",
+			isError: false,
+			result: { details: { tasks: [{ id: 1, subject: "待办", status: "pending" }] } },
+		});
+		turns(10, 9);
+		expect(emit("context", { messages: [] })).toBeUndefined();
+		emit("turn_start", { turnIndex: 19, timestamp: 0 });
+		const after = emit("context", { messages: [] });
+		expect(after.messages[0].content).toContain("- #1 待办");
+	});
+
 	it("cleans up state on session_shutdown", () => {
 		const { emit, turns } = setup();
 		emit("agent_start");
@@ -243,5 +296,172 @@ describe("periodic reminder extension wiring", () => {
 		expect(pi.sendMessage.mock.calls[0][0].customType).toBe("pi-todo-reminder");
 		expect(pi.sendMessage.mock.calls[0][0].display).toBe(true);
 		expect(pi.sendMessage.mock.calls[0][1]).toEqual({ triggerTurn: true });
+	});
+
+	it("pauses settle reminders while plan mode is active and resumes on exit with pre-plan progress", () => {
+		const contractEntry = (mode: "plan" | "normal") => ({
+			type: "custom_message",
+			customType: "plan-mode-transition",
+			content: `[PI PLAN MODE CONTRACT v1: ${mode === "plan" ? "PLAN" : "NORMAL"}]`,
+			display: false,
+			details: { version: 1, mode },
+			timestamp: 0,
+		});
+		const branch: unknown[] = [];
+		const { emit, pi } = setup({ branch });
+		// Real todo progress recorded before plan mode: a settle would normally remind.
+		emit("tool_execution_end", {
+			toolName: "todo",
+			isError: false,
+			result: { details: { tasks: [{ id: 1, subject: "写实现", status: "pending" }] } },
+		});
+
+		// Entering plan mode pauses the chain: no reminder, no prompt to call a
+		// tool plan mode would reject, and the armed chain is preserved.
+		branch.push(contractEntry("plan"));
+		emit("agent_settled", { aborted: false });
+		expect(pi.sendMessage).not.toHaveBeenCalled();
+
+		// Exiting plan mode: the first settle still reminds about the pre-plan progress.
+		branch.push(contractEntry("normal"));
+		emit("agent_settled", { aborted: false });
+		expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+		expect(pi.sendMessage.mock.calls[0][0].content).toContain("#1 写实现");
+		expect(pi.sendMessage.mock.calls[0][1]).toEqual({ triggerTurn: true });
+	});
+
+	it("does not consume the interjection flag while plan mode is active", () => {
+		const contractEntry = (mode: "plan" | "normal") => ({
+			type: "custom_message",
+			customType: "plan-mode-transition",
+			content: `[PI PLAN MODE CONTRACT v1: ${mode === "plan" ? "PLAN" : "NORMAL"}]`,
+			display: false,
+			details: { version: 1, mode },
+			timestamp: 0,
+		});
+		const branch: unknown[] = [];
+		const { emit, pi } = setup({ branch });
+		emit("tool_execution_end", {
+			toolName: "todo",
+			isError: false,
+			result: { details: { tasks: [{ id: 1, subject: "写实现", status: "pending" }] } },
+		});
+		emit("agent_settled", { aborted: false });
+		expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+
+		// Plan mode entry is sent as a user message by the plugin; it must not
+		// consume the interjection flag and silence the resumed reminder.
+		branch.push(contractEntry("plan"));
+		emit("before_agent_start", { messageType: "user", prompt: "/plan" });
+		emit("agent_end", { messages: [{ role: "user", content: "entering plan mode" }] });
+		branch.push(contractEntry("normal"));
+
+		// Real progress after plan mode ends: the reminder fires (a consumed
+		// interjection flag would have silenced this settle).
+		emit("tool_execution_end", {
+			toolName: "todo",
+			isError: false,
+			result: {
+				details: {
+					tasks: [
+						{ id: 1, subject: "写实现", status: "completed" },
+						{ id: 2, subject: "补测试", status: "pending" },
+					],
+				},
+			},
+		});
+		emit("agent_settled", { aborted: false });
+		expect(pi.sendMessage).toHaveBeenCalledTimes(2);
+		expect(pi.sendMessage.mock.calls[1][0].content).toContain("#2 补测试");
+		expect(pi.sendMessage.mock.calls[1][1]).toEqual({ triggerTurn: true });
+	});
+
+	it("pauses settle reminders from a rejected todo call even without a visible contract", () => {
+		const { emit, pi } = setup();
+		emit("tool_execution_end", {
+			toolName: "todo",
+			isError: false,
+			result: { details: { tasks: [{ id: 1, subject: "写实现", status: "pending" }] } },
+		});
+		emit("tool_execution_end", {
+			toolName: "todo",
+			isError: true,
+			result: { content: [{ type: "text", text: "Plan mode blocks tool 'todo' because it is not selected by the Plan policy." }] },
+		});
+		emit("agent_settled", { aborted: false });
+		expect(pi.sendMessage).not.toHaveBeenCalled();
+
+		// A successful todo call disarms suppression and the next settle reminds.
+		emit("tool_execution_end", {
+			toolName: "todo",
+			isError: false,
+			result: { details: { tasks: [{ id: 1, subject: "写实现", status: "completed" }, { id: 2, subject: "补测试", status: "pending" }] } },
+		});
+		emit("agent_settled", { aborted: false });
+		expect(pi.sendMessage).toHaveBeenCalledTimes(1);
+	});
+
+	it("reads the plan contract from the session branch when the request messages lack it", () => {
+		const branch: unknown[] = [];
+		const { emit, turns } = setup({ branch });
+		emit("agent_start");
+		turns(0, 10);
+		branch.push({
+			type: "custom_message",
+			customType: "plan-mode-transition",
+			content: "[PI PLAN MODE CONTRACT v1: PLAN]",
+			display: false,
+			details: { version: 1, mode: "plan" },
+			timestamp: 0,
+		});
+		expect(emit("context", { messages: [] })).toBeUndefined();
+		branch.push({
+			type: "custom_message",
+			customType: "plan-mode-transition",
+			content: "[PI PLAN MODE CONTRACT v1: NORMAL]",
+			display: false,
+			details: { version: 1, mode: "normal" },
+			timestamp: 0,
+		});
+		expect(emit("context", { messages: [] })).toBeDefined();
+	});
+
+	it("prefers the request-time contract over a stale branch contract at injection time", () => {
+		// On older Pi runtimes (<0.87) the plan-mode plugin shares the `context`
+		// phase and restores its in-memory mode into the request messages, which
+		// can be newer than the persisted branch contract. The request's own
+		// contract must win in both directions.
+		const contractMessage = (mode: "plan" | "normal") => ({
+			role: "custom" as const,
+			customType: "plan-mode-transition",
+			content: `[PI PLAN MODE CONTRACT v1: ${mode === "plan" ? "PLAN" : "NORMAL"}]`,
+			display: false,
+			details: { version: 1, mode },
+			timestamp: 0,
+		});
+		const contractEntry = (mode: "plan" | "normal") => ({
+			type: "custom_message",
+			customType: "plan-mode-transition",
+			content: `[PI PLAN MODE CONTRACT v1: ${mode === "plan" ? "PLAN" : "NORMAL"}]`,
+			display: false,
+			details: { version: 1, mode },
+			timestamp: 0,
+		});
+
+		// Stale branch "normal" + fresh request "plan": suppressed.
+		const staleBranch = [contractEntry("normal")];
+		const planView = setup({ branch: staleBranch });
+		planView.emit("agent_start");
+		planView.turns(0, 10);
+		expect(planView.emit("context", { messages: [contractMessage("plan")] })).toBeUndefined();
+
+		// Stale branch "plan" + fresh request "normal": injected.
+		const stalePlanBranch = [contractEntry("plan")];
+		const normalView = setup({ branch: stalePlanBranch });
+		normalView.emit("agent_start");
+		normalView.turns(0, 10);
+		const injected = normalView.emit("context", { messages: [contractMessage("normal")] });
+		expect(injected).toBeDefined();
+		expect(injected.messages).toHaveLength(2);
 	});
 });

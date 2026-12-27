@@ -48,6 +48,100 @@ export const PERIODIC_REMINDER_MAX_TURNS = 25;
 /** Extra turns added to the reminder gap after each injection (capped at PERIODIC_REMINDER_MAX_TURNS). */
 const PERIODIC_REMINDER_STEP_TURNS = 5;
 
+/**
+ * Plan mode interop (@narumitw/pi-plan-mode): that plugin keeps `todo` in the
+ * active tool set but rejects calls by policy, so a periodic reminder would
+ * just provoke a blocked call. It publishes a persisted contract message on
+ * every mode transition, identified by this public customType.
+ */
+export const PLAN_MODE_CONTRACT_TYPE = "plan-mode-transition";
+
+/** Mode carried by the newest plan-mode contract message in the transcript, if any. */
+export type PlanContractMode = "plan" | "normal";
+
+export interface MessageLike {
+	customType?: unknown;
+	content?: unknown;
+	details?: { mode?: unknown } | undefined;
+}
+
+/** Contract markers used by the plan-mode plugin (v1 contract). */
+const NORMAL_CONTRACT_MARKER = "[PI PLAN MODE CONTRACT v1: NORMAL]";
+
+/**
+ * Mode of a plan-mode contract candidate. The plugin identifies contracts by
+ * their content marker; `details.mode` carries the same information in
+ * structured form. Unrecognized shapes are treated as "normal" (fail open —
+ * a reminder is better than silence).
+ */
+function planModeOfContract(candidate: MessageLike): PlanContractMode {
+	const mode = candidate.details?.mode;
+	if (mode === "plan" || mode === "normal") return mode;
+	const content = typeof candidate.content === "string" ? candidate.content : "";
+	// A NORMAL marker anywhere wins: legacy normal contracts (prefixed or
+	// wrapped) must fail open to "normal", never be mistaken for plan mode.
+	if (content.includes(NORMAL_CONTRACT_MARKER)) return "normal";
+	// Older plan contract builds only differed in the prompt body; the
+	// generic marker still identifies them as plan contracts.
+	if (content.includes("PLAN MODE CONTRACT")) return "plan";
+	return "normal";
+}
+
+/**
+ * Read the newest plan-mode contract from a request's message list (last
+ * transition wins). Returns undefined when no contract message is visible
+ * (plugin absent, or compacted away and not yet restored).
+ */
+export function planContractMode(messages: readonly unknown[]): PlanContractMode | undefined {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i] as MessageLike | null;
+		if (message?.customType === PLAN_MODE_CONTRACT_TYPE) {
+			return planModeOfContract(message);
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Read the newest plan-mode contract from persisted session entries (the
+ * plugin publishes contracts with `sendMessage(..., { triggerTurn: false })`,
+ * which persists them as custom_message entries). Unlike the request-message
+ * view this is readable outside an LLM request — e.g. in `agent_settled` —
+ * so mode transitions are observed even when no request followed them.
+ */
+export function planContractModeFromEntries(entries: readonly unknown[]): PlanContractMode | undefined {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i] as (MessageLike & { type?: unknown }) | null;
+		if (entry?.type === "custom_message" && entry.customType === PLAN_MODE_CONTRACT_TYPE) {
+			return planModeOfContract(entry);
+		}
+	}
+	return undefined;
+}
+
+/** Reason prefix the plan-mode plugin uses for every policy rejection. */
+const PLAN_MODE_BLOCK_PREFIX = "Plan mode blocks tool";
+
+/**
+ * True when a tool error result is a plan-mode policy rejection (fallback
+ * signal for sessions where the contract message is not observable). Tolerates
+ * both string content and text-block arrays, matching Pi's error results
+ * (createErrorToolResult wraps the reason in a text block).
+ */
+export function isPlanModeRejection(result: unknown): boolean {
+	const content = (result as { content?: unknown } | null | undefined)?.content;
+	if (typeof content === "string") return content.includes(PLAN_MODE_BLOCK_PREFIX);
+	if (!Array.isArray(content)) return false;
+	return content.some(
+		(block) =>
+			typeof block === "object" &&
+			block !== null &&
+			(block as { type?: unknown }).type === "text" &&
+			typeof (block as { text?: unknown }).text === "string" &&
+			((block as { text: string }).text as string).includes(PLAN_MODE_BLOCK_PREFIX),
+	);
+}
+
 /** Per-session periodic reminder clock. All values are turn counts (0 = before any turn in this run). */
 export interface PeriodicState {
 	currentTurn: number;

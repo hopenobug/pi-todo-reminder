@@ -40,6 +40,8 @@ Pi 扩展：当一次 agent 运行**真正结束**、而 todo 列表里还有未
 - 节流时钟按 sessionKey 维护，每次 `agent_start`（新 run）都重置为 0，不跨 run 累计。`turn_start` 推进当前轮次（0-based `turnIndex` 转为从 1 开始计数，使未用 todo 时第 10 轮触发）。
 - 运行中用户插话（`input` 事件的 `streamingBehavior` 为 `steer` 或 `followUp`）会把插话轮记入 `lastUserTurn` 并重置提醒时钟与退避间隔，给予 10 轮宽限，但不覆盖 `lastTodoTurn`；空闲提交的 prompt 由 `agent_start` 重置。
 - 仅当模型当前可调用 `todo` 工具（活跃工具集包含 `todo`）时才注入，避免给没有该工具的会话制造噪音；无法判断工具集（如会话替换期间 `getActiveTools` 抛错）时按可注入处理（fail open）。
+- **Plan mode 互操作**（`@narumitw/pi-plan-mode`）：plan mode 下 `todo` 仍在活跃工具集中但调用会被策略拒绝（不在 `defaultPlanTools` 白名单），提醒只会诱导出被拒调用。因此检测到 plan mode 激活时抑制提醒：主信号是插件每次模式切换持久化到会话的契约消息（`customType: plan-mode-transition`，`details.mode: plan/normal`，取最新一条）——从会话分支（`ctx.sessionManager.getBranch()`）读取，因此在不经过 LLM 请求的事件（`agent_settled` 等）里也可见；`context` 事件里同时用请求消息列表交叉校验。兜底信号是被拒的 `todo` 调用（错误结果含 "Plan mode blocks tool"）也会按会话武装抑制。`normal` 契约或成功的 `todo` 调用解除抑制；被拒调用不计入空闲时钟（不是真实使用）。
+- Plan mode 激活期间，`agent_settled` 的续跑提醒会**暂停**（不是重置）：不发提醒，但保留签名基线、`reminded` 与插话标志。因此退出 plan mode 后的第一次 settle 仍能按 plan 前的真实进展恢复提醒；`before_agent_start` 与 `agent_end` 在 plan mode 期间也不会消费/置位插话标志（避免 plan 入口的用户消息误杀恢复后的提醒）。
 - 任何 `todo` 工具调用（无论成功失败）都会重置空闲时钟；成功的调用同时更新任务快照。Pi 对 `codemode` 等通过 `ctx.executeTool()` 发起的嵌套调用同样发出 `tool_execution_end`（`toolName: "todo"`，带 `details.tasks`，可选 `parentToolCallId`），因此直接调用与嵌套调用由同一处理器统一覆盖。
 - 周期提醒状态与 `agent_settled` 续跑提醒的 `reminded` / `userInterrupted` / `lastSignature` 完全解耦。
 

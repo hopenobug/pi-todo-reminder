@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
 	incompleteTasks,
+	isPlanModeRejection,
 	nextReminderInterval,
 	PERIODIC_REMINDER_MAX_TURNS,
 	PERIODIC_REMINDER_TURNS,
 	PERIODIC_TODO_TURNS,
+	planContractMode,
+	planContractModeFromEntries,
 	REMINDER_STOP_MARKER,
 	renderPeriodicReminderContent,
 	renderReminderContent,
@@ -157,6 +160,125 @@ describe("renderReminderContent", () => {
 		expect(content).toContain(REMINDER_STOP_MARKER);
 		expect(content).toContain("无法再推进");
 		expect(content).toContain("不要在任何地方提及或复述该标记");
+	});
+});
+
+describe("planContractMode", () => {
+	const contract = (mode: "plan" | "normal") => ({
+		role: "custom",
+		customType: "plan-mode-transition",
+		content: "[PI PLAN MODE CONTRACT v1]",
+		display: false,
+		details: { version: 1, mode },
+		timestamp: 0,
+	});
+
+	it("returns undefined when no contract message is visible", () => {
+		expect(planContractMode([])).toBeUndefined();
+		expect(
+			planContractMode([
+				{ role: "user", content: "hi" },
+				{ role: "custom", customType: "pi-todo-reminder-periodic", content: "x", display: false, timestamp: 0 },
+			]),
+		).toBeUndefined();
+	});
+
+	it("reads the contract mode and lets the newest transition win", () => {
+		expect(planContractMode([contract("plan")])).toBe("plan");
+		expect(planContractMode([contract("plan"), { role: "user", content: "hi" }])).toBe("plan");
+		expect(planContractMode([contract("plan"), contract("normal")])).toBe("normal");
+		expect(planContractMode([contract("normal"), contract("plan")])).toBe("plan");
+	});
+
+	it("treats a contract with an unrecognized mode as normal", () => {
+		expect(
+			planContractMode([{ role: "custom", customType: "plan-mode-transition", content: "x", display: false, timestamp: 0 }]),
+		).toBe("normal");
+	});
+
+	it("fails open to normal for a prefixed legacy NORMAL contract without details", () => {
+		expect(
+			planContractMode([
+				{
+					role: "custom",
+					customType: "plan-mode-transition",
+					content: "legacy prefix [PI PLAN MODE CONTRACT v1: NORMAL]",
+					display: false,
+					timestamp: 0,
+				},
+			]),
+		).toBe("normal");
+	});
+
+	it("still recognizes plan contracts without details, prefixed or exact", () => {
+		expect(
+			planContractMode([
+				{
+					role: "custom",
+					customType: "plan-mode-transition",
+					content: "legacy prefix [PI PLAN MODE CONTRACT v1: PLAN]",
+					display: false,
+					timestamp: 0,
+				},
+			]),
+		).toBe("plan");
+		expect(
+			planContractMode([
+				{
+					role: "custom",
+					customType: "plan-mode-transition",
+					content: "[PI PLAN MODE CONTRACT v1: PLAN]",
+					display: false,
+					timestamp: 0,
+				},
+			]),
+		).toBe("plan");
+	});
+});
+
+describe("planContractModeFromEntries", () => {
+	const entry = (mode: "plan" | "normal") => ({
+		type: "custom_message",
+		customType: "plan-mode-transition",
+		content: `[PI PLAN MODE CONTRACT v1: ${mode === "plan" ? "PLAN" : "NORMAL"}]`,
+		display: false,
+		details: { version: 1, mode },
+		timestamp: 0,
+	});
+
+	it("returns undefined when the branch carries no contract", () => {
+		expect(planContractModeFromEntries([])).toBeUndefined();
+		expect(
+			planContractModeFromEntries([
+				{ type: "message", message: { role: "user", content: "hi" } },
+				{ type: "custom", customType: "pi-todo-reminder-state", data: {} },
+			]),
+		).toBeUndefined();
+	});
+
+	it("reads the newest contract on the branch and ignores other entry types", () => {
+		expect(planContractModeFromEntries([entry("plan")])).toBe("plan");
+		expect(planContractModeFromEntries([entry("plan"), { type: "message", message: { role: "user" } }])).toBe("plan");
+		expect(planContractModeFromEntries([entry("plan"), entry("normal")])).toBe("normal");
+		expect(planContractModeFromEntries([entry("normal"), entry("plan")])).toBe("plan");
+	});
+});
+
+describe("isPlanModeRejection", () => {
+	const rejection = {
+		content: [{ type: "text", text: "Plan mode blocks tool 'todo' because it is not selected by the Plan policy." }],
+	};
+
+	it("matches text-block error results from Pi's createErrorToolResult", () => {
+		expect(isPlanModeRejection(rejection)).toBe(true);
+		expect(isPlanModeRejection({ content: "Plan mode blocks tool 'todo' because it is not selected." })).toBe(true);
+	});
+
+	it("rejects unrelated error results and missing content", () => {
+		expect(isPlanModeRejection({ content: [{ type: "text", text: "Validation failed" }] })).toBe(false);
+		expect(isPlanModeRejection({ content: [{ type: "image", data: "..." }] })).toBe(false);
+		expect(isPlanModeRejection(undefined)).toBe(false);
+		expect(isPlanModeRejection({})).toBe(false);
 	});
 });
 
