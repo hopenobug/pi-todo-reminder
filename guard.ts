@@ -247,10 +247,11 @@ const PERIODIC_LONG_TASK_HINT =
 
 /**
  * Periodic in-run reminder body. With unfinished tasks it lists them
- * (in_progress first, then pending); without any unfinished task (no list,
- * empty list, or all done) it falls back to a generic prompt to create/maintain
- * a task list. Completed/deleted tasks are never listed. Both variants say
- * the reminder can be ignored when it does not apply.
+ * (in_progress first, then pending) and allows ignoring the reminder for a
+ * long-running task whose plan has not changed; without any unfinished task
+ * (no list, empty list, or all done) it firmly asks for an actual todo call
+ * for multi-step work, with no ignore escape hatch so the agent cannot skip
+ * creating a task list indefinitely. Completed/deleted tasks are never listed.
  */
 export function renderPeriodicReminderContent(tasks: readonly Task[] | undefined, turnsSinceTodo: number): string {
 	const all = tasks ?? [];
@@ -263,7 +264,7 @@ export function renderPeriodicReminderContent(tasks: readonly Task[] | undefined
 			...renderIncompleteTaskSection(incomplete),
 		].join("\n");
 	}
-	return `[自动提醒] 你已经连续 ${turnsSinceTodo} 轮没有使用 todo 工具了。如果当前任务包含多个步骤，请用 todo 工具创建任务列表跟踪进度。若当前无需跟踪多步骤进度，可忽略本提醒。`;
+	return `[自动提醒] 你已经连续 ${turnsSinceTodo} 轮没有使用 todo 工具了。如果当前任务包含多个步骤，请立即调用 todo 工具创建任务列表并跟踪进度，后续每有进展就更新任务状态；不要只在思考中计划而不实际调用工具。`;
 }
 
 /**
